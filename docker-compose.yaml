@@ -1,0 +1,85 @@
+services:
+  tinyfw:
+    build: .
+    container_name: tinyfw
+    privileged: true
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -eux
+
+        # Check that /dev/net/tun exists
+        mkdir -p /dev/net
+        [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200
+        chmod 666 /dev/net/tun
+
+        cat > /etc/tinyfw_config.json << EOF
+        {
+          "should_cache": false,
+            "rules": [
+              {
+                "protocol": "tcp",
+                "src_port": 3000,
+                "action": "deny",
+                "forward_to": "127.0.0.1"
+              },
+              {
+                "protocol": "tcp",
+                "src_port": 3001,
+                "action": "allow",
+                "forward_to": "127.0.0.1"
+              }
+            ]
+        }
+        EOF
+
+        exec tinyfw --config /etc/tinyfw_config.json
+
+  server:
+    container_name: server
+    image: python:3.12-slim
+    depends_on: [tinyfw]
+    network_mode: "service:tinyfw"
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -eux
+
+        mkdir -p /srv/3000 /srv/3001
+        echo 'Hello from port 3000!' > /srv/3000/index.html
+        echo 'Hello from port 3001!' > /srv/3001/index.html
+        cd /srv/3000 && python -m http.server 3000 &
+        cd /srv/3001 && python -m http.server 3001 &
+
+        tail -f /dev/null
+
+  lan:
+    container_name: lan
+    image: debian:bookworm-slim
+    depends_on: [tinyfw, server]
+    network_mode: "service:tinyfw"
+    privileged: true
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -eux
+        apt-get update && apt-get install -y --no-install-recommends iproute2 iputils-ping curl netcat-openbsd ca-certificates && rm -rf /var/lib/apt/lists/*
+
+        # Wait for TUN interface to be created by tinyfw service
+        for i in {1..30}; do
+          if ip link show tinyfw0 2>/dev/null; then
+            break
+          fi
+          sleep 1
+        done
+
+        # Configure lan as a host that sends traffic through tinyfw
+        ip addr add 10.0.0.2/24 dev tinyfw0 || true
+        ip link set tinyfw0 up || true
+        # Route to tinyfw's virtual IP through the TUN
+        ip route add 10.0.0.1/32 dev tinyfw0 || true
+        
+        tail -f /dev/null
